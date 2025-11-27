@@ -1,0 +1,373 @@
+
+# Load required libraries
+library(minfi)
+library(sva)
+library(minfiData)
+library(IlluminaHumanMethylationEPICanno.ilm10b4.hg19)
+library(IlluminaHumanMethylationEPICmanifest)
+library(limma)
+
+# READ DATA and Preparing the correct format files for minfi
+Dir<- system.file("Exosome", package = "minfiData")
+list.files(Dir)
+file2 <- read.table(file.path(Dir, "shamila sample sheet.csv"),sep = ";")
+write.csv(file2, "fileconv_exo2.csv", sep = ";")
+exodata_1<- read.metharray.sheet(Dir)
+sub(Dir, "", exodata_1$Basename)
+exoset_2 <- read.metharray.exp(targets = exodata_1)
+annotation(exoset_2)
+
+##Preprocess with SWAN ###############################
+MSet_exo_0 <- preprocessSWAN(exoset_2)
+
+# filter cross reactive probs
+cross_reactive_probes <- read.csv("cross_reactive_probes.csv", stringsAsFactors = FALSE)
+Mset_0 <- MSet_exo_0[!rownames(MSet_exo_0) %in% cross_reactive_probes$TargetID,]
+
+
+##############################################33
+## QUALITY CONTROL & VISUALIZATION
+controlStripPlot(exoset_2, controls="BISULFITE CONVERSION II")
+qcReport(exoset_2, pdf= "Report-sh.pdf")
+
+qc_exo_0 <- getQC(Mset_0) 
+plotQC(qc_exo_0)
+densityPlot(Mset_0)
+densityBeanPlot(Mset_0)
+
+###################################################################################################3
+
+pheno_exo <- pData(Mset_0)
+P_data <- pData(exoset_2)
+pheno_exo2 <- pData(Mset_0)$Sample_Name
+P_data2 <- pData(Mset_0)$Sample_Name
+class(P_data)
+class(P_data2)
+
+Beta_EV<- getBeta(Mset_0)
+exo_B<-mapToGenome(Mset_0)
+class(exo_B)
+genome(exo_B)
+getmet_exo<- getMeth(Mset_0)
+getunmeth_exo<- getUnmeth(Mset_0)
+RSet_G_SW<- ratioConvert(exo_B, what = "both", keepCN = TRUE)
+
+
+########################################################333
+group_mapping <- c(
+  "1" = "Control", "7" = "Control", "10" = "Control", "14" = "Control", "Control" = "Control",
+  "3" = "BCG", "5" = "BCG", "12" = "BCG", "16" = "BCG", "BCG" = "BCG",
+  "2" = "H2O2", "6" = "H2O2", "9" = "H2O2", "13" = "H2O2", "H202" = "H2O2",
+  "4" = "St", "8" = "St", "11" = "St", "15" = "St", "ST" = "St",
+)
+current_names <- sampleNames(exo_B)
+print(pheno_exo2)
+
+##############################################################3
+detP <- detectionP(exoset_2)
+detP <- detP[match(featureNames(exo_B),rownames(detP)),]
+keep <- rowSums(detP < 0.01) == ncol(detP)
+table(keep)
+
+# Subset the GenomicRatioSet
+mSetSqFlt <-  exo_B[keep,]
+table(keep)
+
+mSetSqFlt <- dropLociWithSnps(mSetSqFlt)
+mVals <- getM(mSetSqFlt)
+bVals <- getBeta(mSetSqFlt)
+
+#------------------------
+sampleNames(mSetSqFlt) <- pheno_exo2
+
+print(sampleNames(mSetSqFlt)) 
+
+#------------------------------------------------------
+  new_sample_info <- data.frame(
+    Sample = sampleNames(mSetSqFlt),
+    stringsAsFactors = FALSE
+  )
+new_sample_info$Group <- factor(group_mapping[new_sample_info$Sample])
+
+print(new_sample_info)
+print(table(new_sample_info$Group))
+
+
+### Differentially methylated CpGs (DMC)
+
+library(limma)
+
+new_sample_info$Group <- factor(group_mapping[new_sample_info$Sample])
+design <- model.matrix(~ 0 + Group, data = new_sample_info)
+colnames(design) <- levels(new_sample_info$Group)
+rownames(design) <- new_sample_info$Sample
+print(design)
+print(all(sampleNames(mSetSqFlt) == rownames(design)))
+
+####################### BCG vs Control  ######################################33
+Contrasts.Matrix <- makeContrasts(
+  Treatment1vsControl = BCG - Control,
+  levels = design
+)
+print(Contrasts.Matrix)
+
+
+# fit the actual linear model to the data
+
+# NOTE!! Here we are using beta value: bVals.corrected BUT mVals.corrected can be used.
+fit<-lmFit(bVals,design) 
+colnames(fit$coefficients)
+rownames(Contrasts.Matrix)
+fit2 <- contrasts.fit(fit, Contrasts.Matrix)
+fit2 <- eBayes(fit2)
+summary(decideTests(fit2))
+
+# Extract top differentially methylated CpGs for a chosen contrast
+top_DMCs_BCG <- topTable(fit2, coef=1, adjust.method="BH", sort.by="P", number=Inf)
+
+# View summary or top hits
+head(top_DMCs_BCG)
+
+#############printing the number of cpg sites and saving the list
+significant_BCG <- top_DMCs_BCG[top_DMCs_BCG$P.Val < 0.05 & abs(top_DMCs_BCG$logFC) > 0.1, ]
+
+num_significant_BCG <- nrow(significant_BCG)
+print(num_significant_BCG)
+
+library(openxlsx)
+write.xlsx(significant_BCG, file = "Significant_DMCs_BCG.xlsx", rowNames = TRUE)
+
+#####genes associated with DMCs 
+library(IlluminaHumanMethylation450kanno.ilmn12.hg19)
+annotation <- getAnnotation(IlluminaHumanMethylation450kanno.ilmn12.hg19)
+annotated_DMCs_BCG <- merge(significant_BCG, annotation, by.x = "row.names", by.y = "Name")
+
+library(openxlsx)
+write.xlsx(annotated_DMCs_BCG, file = "Annotated_DMCs_BCG.xlsx", rowNames = FALSE)
+
+
+#########################DMCs in SA vs Cont.########################3
+
+Contrasts.Matrix <- makeContrasts(
+  Treatment1vsControl = St - Control,
+  levels = design
+)
+print(Contrasts.Matrix)
+
+
+# fit the actual linear model to the data
+
+# NOTE!! Here we are using beta value: bVals.corrected BUT mVals.corrected can be used.
+fit<-lmFit(bVals,design) 
+colnames(fit$coefficients)
+rownames(Contrasts.Matrix)
+fit2 <- contrasts.fit(fit, Contrasts.Matrix)
+fit2 <- eBayes(fit2)
+summary(decideTests(fit2))
+
+# Extract top differentially methylated CpGs for a chosen contrast
+top_DMCs <- topTable(fit2, coef=1, adjust.method="BH", sort.by="P", number=Inf)
+
+# View summary or top hits
+head(top_DMCs)
+
+#############printing the number of cpg sites and saving the list
+significant_DMCs <- top_DMCs[top_DMCs$P.Val < 0.05 & abs(top_DMCs$logFC) > 0.1, ]
+
+num_significant <- nrow(significant_DMCs)
+print(num_significant)
+
+library(openxlsx)
+write.xlsx(significant_DMCs, file = "Significant_DMCs_sa.xlsx", rowNames = TRUE)
+
+#########genes associated with DMCs and saving them
+library(IlluminaHumanMethylation450kanno.ilmn12.hg19)
+annotation <- getAnnotation(IlluminaHumanMethylation450kanno.ilmn12.hg19)
+annotated_DMCs <- merge(significant_DMCs, annotation, by.x = "row.names", by.y = "Name")
+
+library(openxlsx)
+write.xlsx(annotated_DMCs, file = "Annotated_DMCs_sa.xlsx", rowNames = 
+             
+################################################## DMCs : h202 vs control######################################################################3=====================
+Contrasts.Matrix <- makeContrasts(
+  Treatment1vsControl = H2O2 - Control,
+  levels = design
+)
+print(Contrasts.Matrix)
+
+
+# fit the actual linear model to the data
+
+# NOTE!! Here we are using beta value: bVals.corrected BUT mVals.corrected can be used.
+fit<-lmFit(bVals,design) 
+colnames(fit$coefficients)
+rownames(Contrasts.Matrix)
+fit2 <- contrasts.fit(fit, Contrasts.Matrix)
+fit2 <- eBayes(fit2)
+summary(decideTests(fit2))
+
+# Extract top differentially methylated CpGs for a chosen contrast
+top_DMCs_H <- topTable(fit2, coef=1, adjust.method="BH", sort.by="P", number=Inf)
+
+# View summary or top hits
+head(top_DMCs_H)
+
+#############printing the number of cpg sites and saving the list
+#significant_DMCs <- top_DMCs[top_DMCs$adj.P.Val < 0.1 & abs(top_DMCs$logFC) > 0.01, ]
+significant_H <- top_DMCs_H[top_DMCs_H$P.Val < 0.05 & abs(top_DMCs_H$logFC) > 0.1, ]
+
+num_significant_H <- nrow(significant_H)
+print(num_significant_H)
+
+library(openxlsx)
+write.xlsx(significant_H, file = "Significant_DMCs_h2o2.xlsx", rowNames = TRUE)
+
+##########################################genes associated with DMCs and saving them
+library(IlluminaHumanMethylation450kanno.ilmn12.hg19)
+annotation <- getAnnotation(IlluminaHumanMethylation450kanno.ilmn12.hg19)
+annotated_DMCs_H <- merge(significant_H, annotation, by.x = "row.names", by.y = "Name")
+
+library(openxlsx)
+write.xlsx(annotated_DMCs_H, file = "Annotated_DMCs_h2o2.xlsx", rowNames = FALSE)
+
+###########################Visualization plots##################33
+
+# Load needed libraries
+library(readxl)
+library(ggplot2)
+library(ggrepel)   
+
+df <- read_excel("BCG.xlsx", sheet = "Sheet 1")
+
+# 2. Remove rows with missing values
+df <- df[!is.na(df$logFC) & !is.na(df$P.Value), ]
+
+# 3. Set thresholds for significance
+pval_cutoff <- 0.05
+logfc_cutoff <- 0.1
+
+# 4. Assign colors based on thresholds
+df$color <- "black"
+df$color[df$P.Value < pval_cutoff & df$logFC < -logfc_cutoff] <- "#B18FFA"  # Down-regulated, significant
+df$color[df$P.Value < pval_cutoff & df$logFC > logfc_cutoff] <- "#F56F27"     # Up-regulated, significant
+
+## 4. Identify significant genes (excluding genes of interest)
+sig_genes <- subset(df, P.Value < pval_cutoff & abs(logFC) > logfc_cutoff & !Gene_Symbol %in% genes_of_interest)
+top_sig_genes <- sig_genes[order(sig_genes$P.Value), ][1:8, ]
+
+
+# 7. Volcano plot using ggrepel for labels
+p <- ggplot(df, aes(x = logFC, y = -log10(P.Value), color = color)) +
+  geom_point(alpha = 0.7) +
+  scale_color_identity() +
+  theme_minimal() +
+  xlab("logFC (effect size)") +
+  ylab("-log10(P)") +
+  ggtitle("Volcano Plot") +
+  geom_hline(yintercept = -log10(pval_cutoff), color = "blue", linetype = "dashed") +
+  geom_vline(xintercept = c(-logfc_cutoff, logfc_cutoff), color = "gray", linetype = "dashed") +
+  # Label your genes of interest in blue
+  geom_text_repel(
+    data = subset(df, Gene_Symbol %in% genes_of_interest),
+    aes(label = Gene_Symbol),
+    size = 2, fontface = "bold", color = "blue",
+    min.segment.length = 0
+  ) +
+  # Label only the top 10 most significant other genes
+  geom_text_repel(
+    data = top_sig_genes,
+    aes(label = Gene_Symbol),
+    size = 2, fontface = "bold", color = "black",
+    min.segment.length = 0,
+  )
+
+
+# Save plots
+ggsave("volcano_BCG_1.jpeg", plot = p, width = 8, height = 6, bg = "white")
+
+######################################################################################pathway enrichment#########################################
+#if (!requireNamespace("BiocManager", quietly = TRUE))
+#  install.packages("BiocManager")
+
+#BiocManager::install("clusterProfiler")
+#BiocManager::install("org.Hs.eg.db")  
+
+library(clusterProfiler)
+library(org.Hs.eg.db)
+library(readxl)
+library(enrichplot)
+
+#-----------------------------------------------------
+genes_df1 <- read_excel("BCG.xlsx", sheet = "Sheet 2")
+set1_genes <- na.omit(genes_df1[[1]])
+set1_entrez <- bitr(set1_genes, fromType="SYMBOL", toType="ENTREZID", OrgDb="org.Hs.eg.db")$ENTREZID
+
+kegg_res1 <- enrichKEGG(gene         = set1_entrez,
+                        organism     = 'hsa',
+                        pvalueCutoff = 1, qvalueCutoff = 1)
+
+barplot(kegg_res1, showCategory=15)
+
+p <- barplot(kegg_res1, showCategory=10, label_format=20, color="pvalue") +
+  theme(axis.text.y = element_text(size = 8))
+
+ggsave("kegg-BCG_10.png", plot = p, width = 5, height = 8, dpi = 300)
+
+kegg_res1_readable <- setReadable(kegg_res1, OrgDb = org.Hs.eg.db, keyType = "ENTREZID")
+
+cnetplot(kegg_res1_readable, showCategory = 10, max.overlaps = 50, categorySize = "pvalue", 
+         node_label = "all", circular = FALSE)
+options(ggrepel.max.overlaps = Inf)
+
+#changing the font size and lable catagory sizes:
+p <- cnetplot(
+  kegg_res1_readable,
+  showCategory = 30,
+  cex_label_category = 0.8,   # Decrease category label size
+  cex_label_gene = 0.4,       # Decrease gene label size
+  font.size = 6              # Set overall font size (optional)
+)
+
+#####################adding log fc--------------
+logfc_file <- "BCG.xlsx"  
+logfc_data <- read_excel(logfc_file, sheet = "Sheet 1")
+head(logfc_data)
+
+# Inspect col names and data to identify gene symbol column and logFC column
+gene_symbol_col <- "Gene_Symbol"
+logfc_col <- "logFC"
+
+# Create named vector: values are logFC, names are gene symbols
+logfc_vector <- logfc_data[[logfc_col]]
+names(logfc_vector) <- logfc_data[[gene_symbol_col]]
+
+
+# Removing entries with NA 
+logfc_vector <- logfc_vector[!is.na(names(logfc_vector)) & !is.na(logfc_vector)]
+
+# removing duplicated
+logfc_vector <- logfc_vector[!duplicated(names(logfc_vector))]
+
+#plotting with log fc-----------
+
+p <- cnetplot(
+  kegg_res1_readable,
+  showCategory = 20,
+  node_label = "all",
+  foldChange = logfc_vector,     
+  color_category = "firebrick",  
+  cex_label_category = 0.8,
+  cex_label_gene = 0.6,
+  font.size = 6
+) + 
+  scale_color_gradient2(
+    low = "blue",
+    mid = "white",
+    high = "red",
+    midpoint = 0,
+    na.value = "grey50",
+    name = "logFC"
+  )
+
+ggsave("kegg_cnetplot_logFC_BCG_20.pdf", plot = p, width = 12, height = 10)
+ggsave("CNTEP-BCG.png", plot = p, width = 5, height = 8, dpi = 300)
